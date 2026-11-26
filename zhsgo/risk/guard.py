@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Protocol
 
 from ..clock import Clock
-from ..errors import CaptchaRequired, RiskLocked
+from ..errors import AuthError, CaptchaRequired, RiskLocked
 from ..logger import captcha as captcha_log
 from ..logger import risk as risk_log
 from ..util import AttrDict
@@ -112,6 +112,8 @@ class Guard:
             ok = False
             try:
                 ok = bool(self.relay.unlock(self.http, rac_id))
+            except AuthError:
+                raise
             except Exception as e:  # 中继自身出问题不该把整个流程炸掉
                 captcha_log(f"中继异常: {e}")
             if not ok:
@@ -123,6 +125,8 @@ class Guard:
 
             try:
                 last = retry()
+            except AuthError:
+                raise
             except Exception as e:
                 captcha_log(f"重发失败，继续重试: {e}")
                 continue

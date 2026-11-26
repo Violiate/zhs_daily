@@ -796,13 +796,220 @@ def test_audit_regressions() -> None:
           f"一口气刷完模式连续推进 {b_unlimited.daily_seconds() / 60:.0f} 分钟不抛 BudgetExhausted")
 
 
+def test_cookie_expired_push_and_qr_viewer() -> None:
+    section("Cookie 失效推送与系统看图工具弹码")
+    import tempfile
+    from unittest.mock import patch
+    from PIL import Image, ImageDraw
+    from urllib.parse import quote_plus
+    import daily
+    from zhsgo.app import App
+    from zhsgo.cli import _extract_qr_matrix, open_qr_image, render_terminal_qr, save_and_render_qr
+    from zhsgo.config import NotifyConfig
+    from zhsgo.net.client import HttpClient
+    from zhsgo.notify import Notifier
+
+    # 1) Notifier 各渠道适配与 Cookie 失效推送
+    posted: List[tuple[str, dict]] = []
+
+    class _MockHttpResp:
+        status_code = 200
+        text = '{"code":0,"errcode":0,"ok":true}'
+
+        @staticmethod
+        def json():
+            return {"code": 0, "errcode": 0, "ok": True}
+
+    def _fake_post(url: str, **kw):
+        posted.append((url, kw))
+        return _MockHttpResp()
+
+    ncfg = NotifyConfig(
+        enabled=True,
+        on_cookie_expired=True,
+        serverchan_key="sctp9527tABCDEF",
+        pushplus_token="pp-token",
+        bark_url="https://api.day.app/MyBarkKey",
+        dingtalk_webhook="https://oapi.dingtalk.com/robot/send?access_token=xxx",
+        dingtalk_secret="SEC123456",
+        wecom_webhook="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=yyy",
+        feishu_webhook="https://open.feishu.cn/open-apis/bot/v2/hook/zzz",
+        telegram_bot_token="123:ABC",
+        telegram_chat_id="888",
+        local_beep=False,
+    )
+    notifier = Notifier(ncfg)
+    with patch("zhsgo.notify.requests.post", side_effect=_fake_post):
+        ok = notifier.notify_cookie_expired("HTTP 401 Forbidden")
+    check(ok is True and len(posted) == 7, f"7 类推送渠道全部成功触发（实际 {len(posted)}）")
+    check(posted[0][0].startswith("https://9527.push.ft07.com/send/sctp9527tABCDEF.send"),
+          f"Server酱³ URL 自动适配: {posted[0][0]}")
+    check(Notifier._serverchan_url("SCT12345") == "https://sctapi.ftqq.com/SCT12345.send",
+          "Server酱 Turbo URL 保持兼容")
+    check(posted[2][0] == "https://api.day.app/push" and posted[2][1]["json"]["device_key"] == "MyBarkKey",
+          "Bark URL 自动转换为 POST /push JSON")
+    check("timestamp=" in posted[3][0] and "sign=" in posted[3][0],
+          "钉钉加签密钥自动生成 timestamp 与 HMAC-SHA256 sign")
+
+    # on_cookie_expired=False 时抑制失效推送
+    posted.clear()
+    ncfg_off = NotifyConfig(enabled=True, on_cookie_expired=False, serverchan_key="SCT1", local_beep=False)
+    with patch("zhsgo.notify.requests.post", side_effect=_fake_post):
+        check(Notifier(ncfg_off).notify_cookie_expired("401") is False and not posted,
+              "on_cookie_expired=False 时可关闭 Cookie 失效推送")
+
+    # 2) HttpClient._finish 在非 JSON 导航（如 cross_site_login）重定向到登录页时抛 AuthError
+    hc = HttpClient(Fingerprint(chrome_major=130, platform="Windows"), FakeClock())
+
+    class _RedirectLoginResp:
+        status_code = 200
+        url = "https://passport.zhihuishu.com/login?service=https://studyh5.zhihuishu.com"
+        text = "<html>login</html>"
+
+    redir_auth = False
+    try:
+        hc._finish(_RedirectLoginResp(), "https://studyservice-api.zhihuishu.com/login/gologin", expect_json=False)
+    except AuthError:
+        redir_auth = True
+    check(redir_auth, "跨站导航重定向至 passport 登录页时立即判定 AuthError")
+
+    # 访问登录页本身不应误判
+    ok_login_page = hc._finish(_RedirectLoginResp(), "https://passport.zhihuishu.com/login", expect_json=False)
+    check(ok_login_page.get("_text") == "<html>login</html>", "直接访问登录页本身不误抛 AuthError")
+
+    # 3) StudyRunner.run_all 与 Guard.recover 绝不吞掉 AuthError
+    clock = FakeClock()
+    fapp = make_app(clock)
+    srunner = StudyRunner(fapp)
+    srunner.list_courses = lambda: [{"type": "zhidao", "name": "测试课", "id": "rac_expired"}]
+    srunner.run_course = lambda *a, **k: (_ for _ in ()).throw(AuthError("播放中途 Cookie 失效"))
+    propagated = False
+    try:
+        srunner.run_all()
+    except AuthError:
+        propagated = True
+    check(propagated, "StudyRunner.run_all 遇到课程内 AuthError 时立即向上冒泡而非吞掉")
+
+    g_auth = Guard(GuardConfig(retry_after_unlock=2), FakeRelay(True, 2), clock)
+    guard_propagated = False
+    try:
+        g_auth.recover(lambda: (_ for _ in ()).throw(AuthError("401")), context="上报")
+    except AuthError:
+        guard_propagated = True
+    check(guard_propagated, "Guard.recover 重试遇到 AuthError 时立即向上抛出")
+
+    # 4) daily.run 在无人值守模式下遇到过期 Cookie：清理死 Cookie + 发送唯一一次推送 + 退出码 2
+    with tempfile.TemporaryDirectory() as tmpdir:
+        state_path = os.path.join(tmpdir, "state", "state.json")
+        os.makedirs(os.path.dirname(state_path), exist_ok=True)
+        stale_cookie = {
+            "name": "CASLOGC",
+            "value": quote_plus(json.dumps({"uuid": "stale-uid"})),
+            "domain": ".zhihuishu.com",
+            "path": "/",
+            "expires": None,
+            "secure": False,
+            "rest": {},
+            "version": 0,
+            "comment": None,
+            "comment_url": None,
+            "rfc2109": False,
+            "discard": True,
+        }
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"cookies": [stale_cookie]}, f)
+        cfg_path = os.path.join(tmpdir, "config.yaml")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            f.write(
+                f'state_file: "{state_path.replace(os.sep, "/")}"\n'
+                "relay:\n  enabled: false\n"
+                "notify:\n  enabled: true\n  serverchan_key: SCT_TEST_KEY\n  local_beep: false\n"
+                "log:\n  dir: \"\"\n"
+            )
+
+        posted.clear()
+        old_lock, old_status, old_hist, old_need = (
+            daily.LOCK_FILE, daily.STATUS_FILE, daily.HISTORY_FILE, daily.NEED_LOGIN
+        )
+        daily.LOCK_FILE = os.path.join(tmpdir, "state", "daily.lock")
+        daily.STATUS_FILE = os.path.join(tmpdir, "state", "daily_status.json")
+        daily.HISTORY_FILE = os.path.join(tmpdir, "state", "daily_history.jsonl")
+        daily.NEED_LOGIN = os.path.join(tmpdir, "state", "NEED_LOGIN")
+        try:
+            with patch("zhsgo.notify.requests.post", side_effect=_fake_post), \
+                 patch.object(StudyRunner, "run_all", side_effect=AuthError("HTTP 401 Forbidden")):
+                rc = daily.main(["--config", cfg_path, "--unattended"])
+            check(rc == 2, f"Cookie 失效时 daily.py 返回退出码 2（实际 {rc}）")
+            check(len(posted) == 1 and "Cookie 已失效" in posted[0][1]["data"]["title"],
+                  f"Cookie 失效时准确发送 1 次推送通知（实际 {len(posted)} 次）")
+            saved_state = json.loads(open(state_path, "r", encoding="utf-8").read())
+            check(saved_state.get("cookies") == [], "失效 Cookie 已从 state.json 清理")
+            check(os.path.isfile(daily.NEED_LOGIN), "已生成 state/NEED_LOGIN 标记文件")
+
+            # 手动 --login 超时不应误报“Cookie 已失效”推送
+            posted.clear()
+            with patch("zhsgo.notify.requests.post", side_effect=_fake_post), \
+                 patch.object(App, "login", side_effect=AuthError("等待扫码超时（180s）")):
+                rc_login = daily.main(["--config", cfg_path, "--login"])
+            check(rc_login == 2 and len(posted) == 0,
+                  "手动 --login 扫码超时不误发 Cookie 失效告警")
+        finally:
+            daily.LOCK_FILE, daily.STATUS_FILE, daily.HISTORY_FILE, daily.NEED_LOGIN = (
+                old_lock, old_status, old_hist, old_need
+            )
+
+    # 5) 二维码展示：自动调用系统默认看图工具 + Windows Server 兜底 + 旧版 PS 终端兼容
+    qr_img = Image.new("RGB", (238, 238), "white")
+    draw = ImageDraw.Draw(qr_img)
+    # 画一个标准 7x7 模块（每模块 7px = 49px）左上定位框，总跨度 29*7 = 203px
+    ox, oy = 14, 14
+    draw.rectangle([ox, oy, ox + 48, oy + 48], fill="black")
+    draw.rectangle([ox + 7, oy + 7, ox + 41, oy + 41], fill="white")
+    draw.rectangle([ox + 14, oy + 14, ox + 34, oy + 34], fill="black")
+    draw.rectangle([ox + 196, oy + 196, ox + 202, oy + 202], fill="black")
+    buf = io.BytesIO()
+    qr_img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    mat = _extract_qr_matrix(qr_img)
+    check(len(mat) == 29 and all(mat[0][:7]), f"精确反推 29x29 二维码模块矩阵（实际 {len(mat)}x{len(mat)}）")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        started_files: List[str] = []
+        with patch.object(sys, "platform", "win32"), \
+             patch("os.startfile", side_effect=lambda p: started_files.append(p), create=True), \
+             patch("zhsgo.cli._enable_windows_vt", return_value=True):
+            out_buf = io.StringIO()
+            with patch("sys.stdout", out_buf):
+                qr_path = save_and_render_qr(png_bytes, tmpdir, in_terminal=True, open_viewer=True)
+            rendered = out_buf.getvalue()
+        check(os.path.isfile(qr_path) and started_files == [os.path.abspath(qr_path)],
+              "save_and_render_qr 自动调用系统默认看图工具打开二维码 PNG")
+        check("▀" not in rendered and "▄" not in rendered and "\033[40m  " in rendered,
+              "终端二维码采用纯 ASCII 空格背景色块，避免旧版中文 PS 半块字符双宽错位")
+
+        # 模拟旧版 Windows Server 终端不支持 VT + 未关联默认 .png 查看器（os.startfile 报错）时的兜底
+        popen_cmds: List[Any] = []
+        with patch.object(sys, "platform", "win32"), \
+             patch("os.startfile", side_effect=OSError("WinError 1155"), create=True), \
+             patch("os.path.isfile", return_value=True), \
+             patch("subprocess.Popen", side_effect=lambda cmd, **kw: popen_cmds.append(cmd)), \
+             patch("zhsgo.cli._enable_windows_vt", return_value=False):
+            out_buf2 = io.StringIO()
+            with patch("sys.stdout", out_buf2):
+                check(render_terminal_qr(png_bytes) is False, "不支持 VT 的旧版终端自动跳过 ANSI 渲染")
+            check("\033[" not in out_buf2.getvalue(), "旧版终端不输出任何 ANSI 乱码序列")
+            check(open_qr_image(qr_path) is True and len(popen_cmds) == 1,
+                  f"os.startfile 失败时自动回退系统内置照片查看器: {popen_cmds[0][0]}")
+
+
 def main() -> int:
     tests = [
         test_config, test_crypto, test_fingerprint, test_pacer, test_watchpoint,
         test_budget, test_guard, test_study_loop, test_study_loop_pause_reports,
         test_hike_loop, test_budget_interrupts_loop, test_answer_parsing,
         test_zhihuishu_qr_login, test_zhidao_cross_site_login,
-        test_audit_regressions,
+        test_audit_regressions, test_cookie_expired_push_and_qr_viewer,
     ]
     for i, fn in enumerate(tests):
         # 节拍本身是随机的，但测试必须可复现 —— 每个用例用独立种子，

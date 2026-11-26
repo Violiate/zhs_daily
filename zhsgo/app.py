@@ -68,7 +68,7 @@ class App:
 
         self.pacer = Pacer(cfg.pacer, self.clock)
         self.budget = Budget(cfg.budget, self.clock, self.state.data)
-        self.notifier = Notifier(cfg.notify)
+        self.notifier = Notifier(cfg.notify, proxies=cfg.proxies)
 
         self.http = HttpClient(self.fingerprint, self.clock, cfg.proxies, cfg.timeout)
 
@@ -87,6 +87,8 @@ class App:
         self.exam = ExamApi(self.zhidao)
 
         self._backend: Optional[Backend] = None
+        self._auth_notified: bool = False
+        self.cookie_expired_on_load: Optional[str] = None
 
         if cfg.auth.save_cookies and self.state.cookies:
             try:
@@ -95,9 +97,8 @@ class App:
                 log().info(f"已恢复上次的登录态 (uuid={uid})")
             except Exception as e:
                 log().warning(f"恢复登录态失败，需要重新登录: {e}")
-                self.http.cookies.clear()
-                self.state.cookies = []
-                self.save_state()
+                self.cookie_expired_on_load = str(e)
+                self.clear_auth()
 
         # 指纹/首次生成的 state 落盘。必须放在 self.http / self.budget 之后，
         # 否则 save_state() 会因为没有 http.cookies 而失败。
@@ -135,6 +136,20 @@ class App:
         """传给 API 层的 uuid 取值器（闭包绑定在实例上，登录后自动生效）。"""
         return self.passport.uuid or ""
 
+    def clear_auth(self) -> None:
+        """清理已失效的本地登录态，避免下次运行继续复用死 cookie。"""
+        self.http.cookies.clear()
+        self.state.cookies = []
+        self.passport.uuid = None
+        self.save_state()
+
+    def notify_cookie_expired(self, reason: str = "") -> bool:
+        """Cookie 失效时发送推送提醒（单次运行内自动去重，避免刷屏）。"""
+        if self._auth_notified:
+            return False
+        self._auth_notified = True
+        return self.notifier.notify_cookie_expired(reason)
+
     # ---------------------------------------------------------------- 登录
 
     def login(self, on_qr=None, *, force: bool = False, qr: bool = False,
@@ -157,6 +172,8 @@ class App:
                 jar = self.passport.login_password(cfg.username, cfg.password)
 
             self.http.cookies = jar
+            self._auth_notified = False
+            self.cookie_expired_on_load = None
             self.save_state()
             log().info(f"登录完成，uuid={self.passport.uuid}")
         except Exception:

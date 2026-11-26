@@ -36,6 +36,7 @@ from zhsgo.errors import (  # noqa: E402
     ZhsError,
 )
 from zhsgo.logger import get as log  # noqa: E402
+from zhsgo.notify import Notifier  # noqa: E402
 from zhsgo.paths import app_root, is_frozen  # noqa: E402
 from zhsgo.runner import StudyRunner  # noqa: E402
 from zhsgo.util import stderr_safe  # noqa: E402
@@ -156,24 +157,23 @@ class RunLock:
                 pass
 
 
-def render_qr(image_bytes: bytes) -> None:
-    """把二维码保存成 PNG，尽量在终端画出来，并在 Windows 上自动弹出图片方便扫码。"""
-    path = os.path.join(ROOT, "state", "login_qr.png")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(image_bytes)
-    try:
-        from zhsgo.cli import render_terminal_qr
+def render_qr(
+    image_bytes: bytes,
+    *,
+    target_dir: Optional[str] = None,
+    in_terminal: bool = True,
+    open_viewer: bool = True,
+) -> str:
+    """保存二维码 PNG，尽量在终端渲染，并自动调用系统默认看图工具展示图片。"""
+    from zhsgo.cli import save_and_render_qr
 
-        render_terminal_qr(image_bytes)
-    except Exception:
-        pass
-    print(f"\n二维码已保存：{path}\n请用手机「知到」App 扫码，并在手机上确认登录。\n")
-    if sys.platform == "win32":
-        try:
-            os.startfile(path)  # type: ignore[attr-defined]
-        except Exception:
-            pass
+    qr_dir = target_dir or os.path.join(ROOT, "state")
+    return save_and_render_qr(
+        image_bytes,
+        qr_dir,
+        in_terminal=in_terminal,
+        open_viewer=open_viewer,
+    )
 
 
 def print_status(cfg: Config) -> int:
@@ -229,6 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="覆盖每日分钟数（传 0 等同于 --all 不限时；默认读 config.yaml）")
     p.add_argument("--speed", type=float, help="覆盖播放速度（默认 1.0，上限 1.5）")
     p.add_argument("--login", action="store_true", help="强制重新扫码登录")
+    p.add_argument("--no-open-qr", action="store_true", help="扫码登录时不自动调用系统看图工具弹出图片")
     p.add_argument("--fetch", "--fetch-courses", dest="fetch", action="store_true",
                    help="拉取课程清单后退出")
     p.add_argument("--status", action="store_true", help="查看今日状态后退出")
@@ -264,6 +265,8 @@ def apply_args(cfg: Config, args: argparse.Namespace) -> None:
         cfg.study.speed = float(args.speed)
     if args.no_relay:
         cfg.relay.enabled = False
+    if getattr(args, "no_open_qr", False):
+        cfg.auth.open_qr_image = False
     if args.debug:
         cfg.log.level = "DEBUG"
 
@@ -346,11 +349,31 @@ def run(args: argparse.Namespace) -> int:
                     )
                     return 0
 
+                qr_dir = (
+                    os.path.dirname(os.path.abspath(cfg.state_file))
+                    if cfg.state_file
+                    else os.path.join(ROOT, "state")
+                )
+
+                def show_qr(img: bytes) -> None:
+                    render_qr(
+                        img,
+                        target_dir=qr_dir,
+                        in_terminal=cfg.auth.qr_in_terminal,
+                        open_viewer=cfg.auth.open_qr_image,
+                    )
+
+                interactive = (
+                    (not getattr(args, "unattended", False))
+                    and sys.stdin is not None
+                    and sys.stdin.isatty()
+                )
+
                 # 登录：有 cookie 就复用；
                 # 若在交互终端运行（非计划任务 --unattended），未登录时直接自动弹出二维码引导扫码，
                 # 扫码成功后无缝继续刷课，对新手小白零门槛。
                 if args.login:
-                    app.login(on_qr=render_qr, force=True, qr=True)
+                    app.login(on_qr=show_qr, force=True, qr=True)
                     try:
                         os.remove(NEED_LOGIN)
                     except OSError:
@@ -359,10 +382,13 @@ def run(args: argparse.Namespace) -> int:
                     log().info("登录完成，cookie 已保存；下次运行即可直接开始学习。")
                     return 0
                 elif not app.passport.uuid:
-                    interactive = (not getattr(args, "unattended", False)) and sys.stdin is not None and sys.stdin.isatty()
                     if interactive:
+                        if app.cookie_expired_on_load or os.path.exists(NEED_LOGIN):
+                            app.notify_cookie_expired(
+                                app.cookie_expired_on_load or "本地保存的登录态已失效，等待重新扫码登录"
+                            )
                         log().info("检测到当前尚未登录（或登录态已过期），正在启动扫码登录...")
-                        app.login(on_qr=render_qr, force=True, qr=True)
+                        app.login(on_qr=show_qr, force=True, qr=True)
                         try:
                             os.remove(NEED_LOGIN)
                         except OSError:
@@ -370,22 +396,22 @@ def run(args: argparse.Namespace) -> int:
                         log().info("扫码登录成功！即将开始自动学习...")
                     else:
                         raise AuthError(
-                            "没有可用登录态。请先双击 run_login.bat 或运行：python daily.py --login"
+                            "没有可用登录态（Cookie 不存在或已失效）。请先双击 run_login.bat 或运行：python daily.py --login"
                         )
 
-                runner = StudyRunner(app)
+                def _execute_task() -> Optional[int]:
+                    nonlocal result, error, all_completed
+                    runner = StudyRunner(app)
+                    if args.fetch:
+                        courses = runner.list_courses()
+                        path = os.path.join(ROOT, "courses.json")
+                        write_json(path, {"courses": courses, "fetched_at": now_iso()})
+                        print(f"\n共 {len(courses)} 门课程，已写入 {path}\n")
+                        for c in courses:
+                            print(f"  [{c.get('type')}] {c.get('id')}  {c.get('name')}")
+                        result = "fetch"
+                        return 0
 
-                if args.fetch:
-                    courses = runner.list_courses()
-                    path = os.path.join(ROOT, "courses.json")
-                    write_json(path, {"courses": courses, "fetched_at": now_iso()})
-                    print(f"\n共 {len(courses)} 门课程，已写入 {path}\n")
-                    for c in courses:
-                        print(f"  [{c.get('type')}] {c.get('id')}  {c.get('name')}")
-                    result = "fetch"
-                    return 0
-
-                try:
                     if args.course:
                         for cid in args.course:
                             runner.run_course(str(cid))
@@ -403,6 +429,32 @@ def run(args: argparse.Namespace) -> int:
                         error = "; ".join(runner.last_course_errors[:3])
                     else:
                         result = "completed" if all_completed else "finished"
+                    return None
+
+                try:
+                    try:
+                        early_rc = _execute_task()
+                        if early_rc is not None:
+                            return early_rc
+                    except AuthError as auth_exc:
+                        # 服务端拒绝了本地旧 Cookie：立即清理死 Cookie 并向用户发送失效推送！
+                        app.clear_auth()
+                        app.notify_cookie_expired(str(auth_exc))
+                        if not interactive:
+                            raise
+                        log().warning(
+                            f"检测到登录态（Cookie）已失效，已发送推送提醒：{auth_exc}\n"
+                            "当前处于交互终端，正在启动扫码重新登录..."
+                        )
+                        app.login(on_qr=show_qr, force=True, qr=True)
+                        try:
+                            os.remove(NEED_LOGIN)
+                        except OSError:
+                            pass
+                        log().info("重新扫码登录成功，继续执行本次学习任务...")
+                        early_rc = _execute_task()
+                        if early_rc is not None:
+                            return early_rc
                 except BudgetExhausted as exc:
                     result = "daily_target_reached"
                     log().warning(f"今日额度用尽，正常收工: {exc}")
@@ -427,12 +479,19 @@ def run(args: argparse.Namespace) -> int:
     except AuthError as exc:
         result = "need_login"
         error = str(exc)
-        try:
-            os.makedirs(os.path.dirname(NEED_LOGIN), exist_ok=True)
-            with open(NEED_LOGIN, "w", encoding="utf-8") as f:
-                f.write(f"{now_iso()}\n{error}\n")
-        except OSError:
-            pass
+        if not (args.login and app is not None and app.passport.uuid):
+            try:
+                os.makedirs(os.path.dirname(NEED_LOGIN), exist_ok=True)
+                with open(NEED_LOGIN, "w", encoding="utf-8") as f:
+                    f.write(f"{now_iso()}\n{error}\n")
+            except OSError:
+                pass
+        if not args.login:
+            if app is not None:
+                app.clear_auth()
+                app.notify_cookie_expired(error)
+            else:
+                Notifier(cfg.notify, proxies=cfg.proxies).notify_cookie_expired(error)
         log().error(f"登录问题: {exc}")
         return 2
     except CaptchaRequired as exc:

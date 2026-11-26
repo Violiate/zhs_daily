@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from ..ai.prompts import AnswerContext
 from ..app import App
+from ..errors import AuthError, BudgetExhausted, CaptchaRequired, RiskLocked, Stopped
 from ..logger import get as log
 from ..util import progress_bar, shorten
 from .exam import AiExamRunner, AnswerCache
@@ -74,6 +75,8 @@ class AiCourseRunner:
         if progress < 100:
             try:
                 resources = self.ai.resources(course_id, class_id, kid)
+            except (AuthError, BudgetExhausted, Stopped, RiskLocked, CaptchaRequired):
+                raise
             except Exception as e:
                 log().error(f"知识点 {kname} 资源列表获取失败: {e}")
                 return
@@ -117,6 +120,8 @@ class AiCourseRunner:
             try:
                 self.ai.complete_resource(course_id, class_id, kid, detail.get("resourcesUid"), 1)
                 self._tree(4, "已标记完成")
+            except (AuthError, BudgetExhausted, Stopped, RiskLocked, CaptchaRequired):
+                raise
             except Exception as e:
                 log().error(f"标记资源完成失败: {e}")
             return
@@ -125,6 +130,8 @@ class AiCourseRunner:
             try:
                 self._watch_video(course_id, class_id, detail.get("resourcesFileId"), kid, 1)
                 self._tree(4, "视频已完成")
+            except (AuthError, BudgetExhausted, Stopped, RiskLocked, CaptchaRequired):
+                raise
             except Exception as e:
                 log().error(f"AI 视频处理失败: {e}")
             return

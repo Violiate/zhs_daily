@@ -22,6 +22,7 @@ from ..errors import (
     BudgetExhausted,
     CaptchaRequired,
     RiskError,
+    RiskLocked,
     Stopped,
     TimeLimitExceeded,
     ZhsError,
@@ -150,9 +151,7 @@ class StudyRunner:
                 raise Stopped("用户停止")
             try:
                 self.run_course(c["id"], kind=c.get("type"))
-            except Stopped:
-                raise
-            except BudgetExhausted:
+            except (Stopped, BudgetExhausted, AuthError, RiskLocked):
                 raise
             except Exception as e:
                 msg = f"{c.get('name', '')}({c.get('id', '')}): {e}"
@@ -219,7 +218,7 @@ class StudyRunner:
                     self._tree_print(3, f"视频 {video.get('name')}")
                     try:
                         self.run_zhidao_video(ctx, video)
-                    except (Stopped, BudgetExhausted, AuthError):
+                    except (Stopped, BudgetExhausted, AuthError, RiskLocked):
                         raise
                     except TimeLimitExceeded as e:
                         log().warning(f"本课时限用尽，跳过剩余视频: {e}")
@@ -559,7 +558,7 @@ class StudyRunner:
         for chapter in ctx.root:
             try:
                 self._hike_walk(ctx, chapter, 1, target_vids=target_vids)
-            except (Stopped, BudgetExhausted, AuthError):
+            except (Stopped, BudgetExhausted, AuthError, RiskLocked):
                 raise
             except TimeLimitExceeded as e:
                 log().warning(f"时限用尽: {e}")

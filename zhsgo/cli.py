@@ -12,7 +12,11 @@ import argparse
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
+import webbrowser
+from pathlib import Path
 from typing import Any, List, Optional
 
 from . import __version__
@@ -20,52 +24,263 @@ from .app import App
 from .config import Config
 from .errors import AuthError, BudgetExhausted, CaptchaRequired, RiskLocked, ZhsError
 from .logger import get as log
+from .notify import Notifier
 from .runner import AiCourseRunner, StudyRunner
 from .util import stderr_safe
 
 
 # ---------------------------------------------------------------------- 二维码
 
-def save_and_render_qr(image_bytes: bytes, target_dir: str, in_terminal: bool = True) -> str:
-    path = os.path.join(target_dir, "login_qr.png")
+def _enable_windows_vt() -> bool:
+    """在 Windows 控制台（含旧版 PowerShell 5.1）开启 ANSI 虚拟终端序列支持。
+
+    若宿主机是非常老的 Windows Server 控制台且完全不支持 VT 模式，返回 False，
+    调用方应跳过 ANSI 转义渲染以避免满屏乱码。
+    """
+    if sys.platform != "win32":
+        return os.environ.get("TERM", "") != "dumb"
     try:
-        os.makedirs(target_dir, exist_ok=True)
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            enable_vt = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            if mode.value & enable_vt:
+                return True
+            return bool(kernel32.SetConsoleMode(handle, mode.value | enable_vt))
+        return bool(os.environ.get("WT_SESSION") or os.environ.get("TERM"))
+    except Exception:
+        return False
+
+
+def _extract_qr_matrix(img: Any) -> List[List[bool]]:
+    """从二维码灰度图中精确提取模块布尔矩阵（True=深色模块），避免任意缩放失真。"""
+    from PIL import Image
+
+    gray = img.convert("L")
+    w, h = gray.size
+    px = gray.load()
+
+    x0, y0, x1, y1 = w, h, -1, -1
+    for y in range(h):
+        for x in range(w):
+            if px[x, y] < 128:
+                if x < x0:
+                    x0 = x
+                if y < y0:
+                    y0 = y
+                if x > x1:
+                    x1 = x
+                if y > y1:
+                    y1 = y
+
+    if x1 <= x0 or y1 <= y0:
+        small = gray.resize((33, 33), Image.Resampling.NEAREST)
+        spx = small.load()
+        return [[spx[x, y] < 128 for x in range(33)] for y in range(33)]
+
+    span_w = x1 - x0 + 1
+    span_h = y1 - y0 + 1
+
+    # 左上角定位图案顶边固定为连续 7 个深色模块，可据此反推精确模块像素宽度
+    probe_y = min(y1, y0 + max(1, span_h // 100))
+    start_x = x0
+    while start_x <= x1 and px[start_x, probe_y] >= 128:
+        start_x += 1
+    run = 0
+    cx = start_x
+    while cx <= x1 and px[cx, probe_y] < 128:
+        run += 1
+        cx += 1
+
+    modules = 0
+    if run >= 7:
+        step_est = run / 7.0
+        est = int(round(span_w / step_est))
+        # 标准二维码边长满足 4 * version + 17 (21..177)
+        nearest_std = min(range(21, 65, 4), key=lambda m: abs(m - est))
+        if abs(nearest_std - est) <= 2:
+            modules = nearest_std
+
+    if modules < 21 or modules > 61:
+        modules = 33
+
+    step_x = span_w / float(modules)
+    step_y = span_h / float(modules)
+    matrix: List[List[bool]] = []
+    for r in range(modules):
+        sy = min(h - 1, max(0, int(y0 + (r + 0.5) * step_y)))
+        row: List[bool] = []
+        for c in range(modules):
+            sx = min(w - 1, max(0, int(x0 + (c + 0.5) * step_x)))
+            row.append(px[sx, sy] < 128)
+        matrix.append(row)
+    return matrix
+
+
+def open_qr_image(path: str) -> bool:
+    """调用系统默认的看图工具打开二维码图片（兼容 Windows Server / macOS / Linux）。"""
+    if not path:
+        return False
+    abs_path = os.path.abspath(path)
+    if not os.path.isfile(abs_path):
+        return False
+
+    if sys.platform == "win32":
+        # 1) 首选：Windows Shell 默认关联程序（即系统默认看图工具）
+        try:
+            os.startfile(abs_path)  # type: ignore[attr-defined]
+            log().info(f"已调用系统默认看图工具打开二维码图片：{abs_path}")
+            return True
+        except Exception as first_err:
+            log().debug(f"os.startfile 打开二维码失败，尝试系统内置查看器兜底: {first_err}")
+
+        # 2) Windows Server 常见兜底：部分服务器未注册 .png 默认打开方式，
+        #    依次尝试经典 Windows 照片查看器 (shimgvw.dll)、画图 (mspaint) 与默认浏览器
+        sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+        shimgvw = os.path.join(sys_root, "System32", "shimgvw.dll")
+        rundll32 = os.path.join(sys_root, "System32", "rundll32.exe")
+        if os.path.isfile(shimgvw) and os.path.isfile(rundll32):
+            try:
+                subprocess.Popen(
+                    [rundll32, f"{shimgvw},ImageView_Fullscreen", abs_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                log().info(f"已调用 Windows 照片查看器打开二维码图片：{abs_path}")
+                return True
+            except Exception:
+                pass
+
+        mspaint = shutil.which("mspaint") or os.path.join(sys_root, "System32", "mspaint.exe")
+        if mspaint and os.path.isfile(mspaint):
+            try:
+                subprocess.Popen(
+                    [mspaint, abs_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                log().info(f"已调用系统画图工具打开二维码图片：{abs_path}")
+                return True
+            except Exception:
+                pass
+
+        try:
+            if webbrowser.open(Path(abs_path).as_uri()):
+                log().info(f"已调用默认浏览器打开二维码图片：{abs_path}")
+                return True
+        except Exception:
+            pass
+        return False
+
+    if sys.platform == "darwin":
+        try:
+            subprocess.Popen(
+                ["open", abs_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            log().info(f"已调用系统默认看图工具打开二维码图片：{abs_path}")
+            return True
+        except Exception:
+            return False
+
+    if sys.platform.startswith("linux"):
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return False
+        opener = shutil.which("xdg-open") or shutil.which("gio")
+        if opener:
+            cmd = [opener, "open", abs_path] if os.path.basename(opener) == "gio" else [opener, abs_path]
+            try:
+                subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                log().info(f"已调用系统默认看图工具打开二维码图片：{abs_path}")
+                return True
+            except Exception:
+                return False
+
+    return False
+
+
+def save_and_render_qr(
+    image_bytes: bytes,
+    target_dir: str,
+    in_terminal: bool = True,
+    open_viewer: bool = True,
+) -> str:
+    """保存二维码 PNG，按需在终端渲染，并调用系统默认看图工具直接向用户展示。"""
+    target_dir = target_dir or "."
+    path = os.path.abspath(os.path.join(target_dir, "login_qr.png"))
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as f:
             f.write(image_bytes)
-    except Exception:
+    except Exception as e:
+        log().warning(f"保存二维码图片失败: {e}")
         path = ""
+
     if in_terminal:
         try:
             render_terminal_qr(image_bytes)
         except Exception as e:
-            log().warning(f"终端二维码渲染失败（可打开 {path} 扫描）: {e}")
+            log().warning(f"终端二维码渲染失败（将直接打开图片供扫码）: {e}")
+
+    opened = False
+    if open_viewer and path:
+        opened = open_qr_image(path)
+
+    if path:
+        viewer_tip = (
+            "已自动调用系统看图工具弹出二维码窗口，请直接扫码！"
+            if opened
+            else "当前环境未能自动弹出看图窗口，请手动打开上方路径图片扫码。"
+        )
+        print(
+            f"\n二维码已保存：{path}\n"
+            f"{viewer_tip}\n"
+            f"请用手机「知到」App 扫码，并在手机上确认登录。\n"
+        )
     return path
 
 
-def render_terminal_qr(image_bytes: bytes) -> None:
-    from PIL import Image, ImageOps
-    img = Image.open(io.BytesIO(image_bytes)).convert("L")
-    img = ImageOps.invert(img)
-    img = img.resize((45, 45), Image.Resampling.NEAREST)
-    px = img.load()
-    lines = []
-    for y in range(0, 45, 2):
-        row = ["\033[0;37;47m  "]
-        for x in range(45):
-            top = px[x, y] > 128
-            bottom = px[x, y + 1] > 128 if y + 1 < 45 else False
-            if top and bottom:
-                row.append("\033[0;37;40m  ")
-            elif top and not bottom:
-                row.append("\033[0;37;40m▀▀")
-            elif not top and bottom:
-                row.append("\033[0;37;40m▄▄")
-            else:
-                row.append("\033[0;37;47m  ")
-        row.append("\033[0m")
-        lines.append("".join(row))
+def render_terminal_qr(image_bytes: bytes) -> bool:
+    """在终端渲染二维码。
+
+    兼容旧版 Windows PowerShell：
+      1. 主动开启虚拟终端 ANSI 序列，若终端完全不支持则跳过以避免输出乱码；
+      2. 使用纯 ASCII 双空格配 ANSI 背景色替代 Unicode 半块字符（▀/▄），
+         彻底规避中文 Windows 控制台点阵/新宋体下 ▀ 被渲染成双宽导致二维码错位的问题。
+    """
+    if not _enable_windows_vt():
+        log().info("当前终端不支持 ANSI 二维码渲染，请使用自动弹出的看图工具扫码")
+        return False
+
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(image_bytes))
+    matrix = _extract_qr_matrix(img)
+    n = len(matrix)
+    white = "\033[47m  "
+    black = "\033[40m  "
+    reset = "\033[0m"
+
+    border_row = white * (n + 2) + reset
+    lines = [border_row]
+    for row in matrix:
+        cells = [white]
+        for dark in row:
+            cells.append(black if dark else white)
+        cells.append(white)
+        cells.append(reset)
+        lines.append("".join(cells))
+    lines.append(border_row)
     print("\n".join(lines))
-    print("请用手机 App 扫描上方二维码（或打开 state/login_qr.png）")
+    return True
 
 
 # ---------------------------------------------------------------------- 参数
@@ -208,6 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-u", "--username", help="账号")
     p.add_argument("-p", "--password", help="密码（会留在命令历史里，慎用）")
     p.add_argument("-q", "--qrlogin", action="store_true", help="强制使用二维码登录")
+    p.add_argument("--no-open-qr", action="store_true", help="扫码登录时不自动弹出系统看图工具")
     p.add_argument("-s", "--speed", type=float, help="播放速度（会被夹到前端上限）")
     p.add_argument("-t", "--threshold", type=float, help="完成判定阈值，默认 0.99")
     p.add_argument("-l", "--limit", type=float, help="单门课时限（分钟）")
@@ -239,6 +455,8 @@ def apply_cli_overrides(cfg: Config, args: argparse.Namespace) -> None:
         cfg.auth.password = args.password
     if args.qrlogin:
         cfg.auth.use_qr = True
+    if getattr(args, "no_open_qr", False):
+        cfg.auth.open_qr_image = False
     if args.speed is not None:
         cfg.study.speed = args.speed
     if args.threshold is not None:
@@ -338,6 +556,7 @@ def _run(argv: List[str]) -> int:
         print("dry-run 结束（没有连接任何服务）")
         return 0
 
+    app: Optional[App] = None
     try:
         with App(cfg) as app:
             if args.budget and not args.course and not args.aicourse and not args.fetch:
@@ -346,33 +565,51 @@ def _run(argv: List[str]) -> int:
                 log().info("请求间隔样本：" + json.dumps(app.http.pacing_report(), ensure_ascii=False))
                 return 0
 
-            app.login(on_qr=lambda img: save_and_render_qr(img, os.path.dirname(cfg.state_file)))
+            if not args.qrlogin and not app.passport.uuid and app.cookie_expired_on_load:
+                app.notify_cookie_expired(app.cookie_expired_on_load)
 
-            if args.fetch:
-                courses = StudyRunner(app).list_courses()
-                path = os.path.join(cfg.base_dir, "courses.json")
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(courses, f, indent=2, ensure_ascii=False)
-                log().info(f"课程清单已写入 {path}（{len(courses)} 门）")
-                if args.json:
-                    print(json.dumps(courses, indent=2, ensure_ascii=False))
+            qr_dir = os.path.dirname(os.path.abspath(cfg.state_file)) if cfg.state_file else "."
+            app.login(
+                on_qr=lambda img: save_and_render_qr(
+                    img,
+                    qr_dir,
+                    in_terminal=cfg.auth.qr_in_terminal,
+                    open_viewer=cfg.auth.open_qr_image,
+                ),
+                force=bool(args.qrlogin),
+                qr=bool(args.qrlogin),
+            )
+
+            try:
+                if args.fetch:
+                    courses = StudyRunner(app).list_courses()
+                    path = os.path.join(cfg.base_dir, "courses.json")
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(courses, f, indent=2, ensure_ascii=False)
+                    log().info(f"课程清单已写入 {path}（{len(courses)} 门）")
+                    if args.json:
+                        print(json.dumps(courses, indent=2, ensure_ascii=False))
+                    return 0
+
+                if args.aicourse:
+                    course_id, class_id = args.aicourse
+                    AiCourseRunner(app).run(_maybe_int(course_id), _maybe_int(class_id))
+                    return 0
+
+                runner = StudyRunner(app)
+
+                if args.course:
+                    for cid in args.course:
+                        runner.run_course(cid, video_ids=args.videos or None)
+                    return 0
+
+                log().info("未指定课程，自动处理全部课程")
+                runner.run_all()
                 return 0
-
-            if args.aicourse:
-                course_id, class_id = args.aicourse
-                AiCourseRunner(app).run(_maybe_int(course_id), _maybe_int(class_id))
-                return 0
-
-            runner = StudyRunner(app)
-
-            if args.course:
-                for cid in args.course:
-                    runner.run_course(cid, video_ids=args.videos or None)
-                return 0
-
-            log().info("未指定课程，自动处理全部课程")
-            runner.run_all()
-            return 0
+            except AuthError as auth_err:
+                app.clear_auth()
+                app.notify_cookie_expired(str(auth_err))
+                raise
 
     except BudgetExhausted as e:
         log().warning(f"配额用尽，正常收工: {e}")
@@ -384,6 +621,11 @@ def _run(argv: List[str]) -> int:
         log().error(f"风控锁定，建议今天先停手: {e}")
         return 4
     except AuthError as e:
+        if not args.qrlogin:
+            if app is not None:
+                app.notify_cookie_expired(str(e))
+            else:
+                Notifier(cfg.notify, proxies=cfg.proxies).notify_cookie_expired(str(e))
         log().error(f"登录问题: {e}")
         return 2
     except KeyboardInterrupt:

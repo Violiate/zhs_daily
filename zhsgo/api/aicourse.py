@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from ..crypto import AI_KEY, HOME_KEY
+from ..errors import AuthError
 from ..net import endpoints as ep
 from ..util import AttrDict
 from .zhidao import ZhidaoApi
@@ -72,6 +73,8 @@ class AiCourseApi:
                 "dateFormate": self.z.pacer.ts_ms(),
             }, key=AI_KEY, ok_code=200, content_type="json", context="上报 AI 视频进度")
             return True
+        except AuthError:
+            raise
         except Exception:
             return False
 

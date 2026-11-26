@@ -12,7 +12,7 @@ import threading
 from typing import Any, List, Optional, Sequence
 
 from ..crypto import EXAM_KEY
-from ..errors import ApiError
+from ..errors import ApiError, AuthError
 from ..net import endpoints as ep
 from ..util import AttrDict
 from .zhidao import ZhidaoApi
@@ -32,6 +32,8 @@ class ExamApi:
             try:
                 return self.z.call(ep.EXAM_OPEN, payload, key=EXAM_KEY, ok_code=0,
                                    context="开启考试")
+            except AuthError:
+                raise
             except Exception as e:
                 last = e
         raise ApiError("openExam", f"开启考试失败: {last}", ep.EXAM_OPEN)
@@ -45,6 +47,8 @@ class ExamApi:
                                   method="GET", context="获取答题卡")
                 parts = ret.data.partSheetVos
                 return list(parts[0].questionSheetVos) if parts else []
+            except AuthError:
+                raise
             except Exception as e:
                 last = e
         raise ApiError("getSheet", f"获取答题卡失败: {last}", ep.EXAM_SHEET)
@@ -60,6 +64,8 @@ class ExamApi:
                 ret = self.z.call(ep.EXAM_QUESTION, payload, key=EXAM_KEY, ok_code=0,
                                   method="GET", context="获取题目")
                 return ret.data
+            except AuthError:
+                raise
             except Exception:
                 continue
         return None
@@ -78,6 +84,8 @@ class ExamApi:
                 "answer": "#@#".join(str(a) for a in answers),
             }, key=EXAM_KEY, ok_code=0, context="保存答案")
             return True
+        except AuthError:
+            raise
         except Exception:
             return False
 
@@ -92,6 +100,8 @@ class ExamApi:
             try:
                 self.z.call(ep.EXAM_SUBMIT, payload, key=EXAM_KEY, ok_code=0, context="交卷")
                 return True
+            except AuthError:
+                raise
             except Exception as e:
                 last = e
         raise ApiError("submit", f"交卷失败: {last}", ep.EXAM_SUBMIT)

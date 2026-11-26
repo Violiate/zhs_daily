@@ -21,6 +21,7 @@ auth:
   use_qr: true
   save_cookies: true
   qr_in_terminal: true
+  open_qr_image: true        # 展示二维码时自动调用系统默认看图工具弹出图片（兼容旧版 PowerShell）
 
 # ---------- 指纹 ----------
 # 留空则随机挑一个并**固定写入 state_file**（换号不换指纹）
@@ -110,8 +111,14 @@ ai:
 # ---------- 通知 ----------
 notify:
   enabled: true
-  serverchan_key: ""
-  dingtalk_webhook: ""
+  on_cookie_expired: true    # Cookie 失效时自动发送推送提醒
+  serverchan_key: ""         # Server酱 SendKey（兼容 Turbo 与 Server酱³）
+  pushplus_token: ""         # PushPlus Token
+  bark_url: ""               # Bark 推送地址或 Device Key
+  dingtalk_webhook: ""       # 钉钉群机器人 Webhook
+  dingtalk_secret: ""        # 钉钉机器人加签密钥（可选）
+  wecom_webhook: ""          # 企业微信群机器人 Webhook
+  feishu_webhook: ""         # 飞书群机器人 Webhook
   telegram_bot_token: ""
   telegram_chat_id: ""
   local_beep: true

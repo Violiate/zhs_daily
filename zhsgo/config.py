@@ -51,6 +51,7 @@ class AuthConfig:
     use_qr: bool = True                     # 账号密码登录目前容易触发风控，默认扫码
     save_cookies: bool = True
     qr_in_terminal: bool = True
+    open_qr_image: bool = True              # 展示二维码时自动调用系统默认看图工具打开图片
 
 
 @dataclass
@@ -76,8 +77,14 @@ class AiConfig:
 @dataclass
 class NotifyConfig:
     enabled: bool = True
+    on_cookie_expired: bool = True          # Cookie 失效时向用户发送推送提醒
     serverchan_key: str = ""
+    pushplus_token: str = ""
+    bark_url: str = ""
     dingtalk_webhook: str = ""
+    dingtalk_secret: str = ""
+    wecom_webhook: str = ""
+    feishu_webhook: str = ""
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
     local_beep: bool = True

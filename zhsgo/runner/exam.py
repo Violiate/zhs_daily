@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ..ai.client import Answerer
 from ..ai.prompts import AnswerContext
 from ..app import App
-from ..errors import ZhsError
+from ..errors import AuthError, BudgetExhausted, CaptchaRequired, RiskLocked, Stopped, ZhsError
 from ..logger import get as log
 from ..util import progress_bar
 
@@ -134,6 +134,8 @@ class AiExamRunner:
                     progress_bar(index, total, prefix="答题", suffix="")
 
             self.exam.submit(self.exam_test_id, self.paper_id, self.course_id, self.knowledge_id)
+        except (AuthError, BudgetExhausted, Stopped, RiskLocked, CaptchaRequired):
+            raise
         except ZhsError as e:
             log().error(f"考试 {self.exam_test_id} 失败: {e}")
             return ExamOutcome(False, 0, 0, submitted=False)

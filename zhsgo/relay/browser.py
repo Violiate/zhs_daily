@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 
 from ..clock import Clock
+from ..errors import AuthError
 from ..util import merge_cookies
 
 
@@ -88,6 +89,8 @@ class BrowserRelay:
             return False
         try:
             return asyncio.run(self._unlock(http, rac_id))
+        except AuthError:
+            raise
         except RuntimeError:
             # 已经在事件循环里（被 async 调用），换子线程
             return self._unlock_in_thread(http, rac_id)
@@ -203,6 +206,8 @@ class BrowserRelay:
                     logger.warning(f"打开学习页超时（继续等待验证码）: {e}")
 
                 await asyncio.sleep(random.uniform(3.0, 6.5))
+                if "passport.zhihuishu.com/login" in (page.url or ""):
+                    raise AuthError("浏览器中继打开学习页时被重定向至登录页，Cookie 已失效")
 
                 # 用真实 CDP 输入激活 userActivation 与页面行为采集
                 try:

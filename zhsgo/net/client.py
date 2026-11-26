@@ -99,6 +99,13 @@ class HttpClient:
         if resp.status_code >= 400:
             raise BadStatus(resp.status_code, url, resp.text)
         if not expect_json:
+            if (
+                "passport.zhihuishu.com/login" not in url
+                and "passport.zhihuishu.com/login" in (resp.url or "")
+            ):
+                raise AuthError(
+                    f"接口被重定向至登录页 ({url})，登录态已失效，请重新扫码登录"
+                )
             return AttrDict({"_text": resp.text}, default=None)
         try:
             data = wrap(resp.json(), default=None)
@@ -122,8 +129,13 @@ class HttpClient:
             code = data.get("code")
             status = data.get("status")
             msg = str(data.get("message") or data.get("msg") or "")
-            if code in (401, 403, -1001) or status in (401, 403) or (
-                any(k in msg for k in ("未登录", "请先登录", "登录已过期", "会话已失效"))
+            if (
+                code in (401, 403, -1001, "401", "403", "-1001")
+                or status in (401, 403, "401", "403")
+                or any(k in msg for k in (
+                    "未登录", "请先登录", "登录已过期", "会话已失效",
+                    "登录失效", "登录超时", "重新登录", "认证失败",
+                ))
             ):
                 raise AuthError(f"服务端提示未登录 ({code or status}: {msg}): {url}")
         return data
